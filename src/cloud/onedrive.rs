@@ -73,25 +73,22 @@ pub struct OneDriveClient {
     /// Root folder path on OneDrive, e.g. "/Documents/Sync"
     remote_root: String,
     /// OAuth config for auto-refreshing expired tokens
-    oauth_config: Option<OneDriveConfig>,
+    oauth_config: OneDriveConfig,
 }
 
 impl OneDriveClient {
-    pub fn new(
-        access_token: String,
+    pub async fn authenticated(
+        http: &Client,
+        cfg: &OneDriveConfig,
         remote_root: String,
-        oauth_config: Option<OneDriveConfig>,
-    ) -> Self {
-        let http = Client::builder()
-            .timeout(std::time::Duration::from_secs(60))
-            .build()
-            .expect("Failed to build HTTP client");
-        OneDriveClient {
-            http,
+    ) -> Result<Self> {
+        let access_token = crate::auth::get_access_token(cfg, http).await?;
+        Ok(Self {
+            http: http.clone(),
             access_token: Arc::new(RwLock::new(access_token)),
             remote_root,
-            oauth_config,
-        }
+            oauth_config: cfg.clone(),
+        })
     }
 
     /// Clone client sharing the same HTTP connection pool and access token, but targeting a different remote root
@@ -104,12 +101,6 @@ impl OneDriveClient {
         }
     }
 
-    /// Update the access token (called after a refresh)
-    pub async fn set_token(&self, token: String) {
-        let mut w = self.access_token.write().await;
-        *w = token;
-    }
-
     /// Authorization header value
     async fn auth_header(&self) -> String {
         let r = self.access_token.read().await;
@@ -117,17 +108,12 @@ impl OneDriveClient {
     }
 
     /// Attempt to refresh token if 401 is received
-    async fn refresh_token_if_needed(&self) -> Result<String> {
-        if let Some(ref cfg) = self.oauth_config {
-            info!("Access token expired or rejected (401), refreshing token…");
-            let new_token = crate::auth::get_access_token(cfg, &self.http).await?;
-            let mut w = self.access_token.write().await;
-            *w = new_token.clone();
-            info!("Access token refreshed successfully.");
-            Ok(new_token)
-        } else {
-            Err(anyhow!("No OAuth configuration available to refresh token"))
-        }
+    async fn refresh_token_if_needed(&self) -> Result<()> {
+        info!("Access token expired or rejected (401), refreshing token…");
+        let token = crate::auth::get_access_token(&self.oauth_config, &self.http).await?;
+        *self.access_token.write().await = token;
+        info!("Access token refreshed successfully.");
+        Ok(())
     }
 
     /// Execute a Graph API request with retry for:
@@ -149,7 +135,7 @@ impl OneDriveClient {
             let status = resp.status();
 
             // 1. Handle Token Expiration (401 Unauthorized)
-            if status == StatusCode::UNAUTHORIZED && !refreshed_token && self.oauth_config.is_some() {
+            if status == StatusCode::UNAUTHORIZED && !refreshed_token {
                 refreshed_token = true;
                 if let Err(e) = self.refresh_token_if_needed().await {
                     warn!("Token auto-refresh failed: {}", e);

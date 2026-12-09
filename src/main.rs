@@ -14,7 +14,7 @@ use tao::event::{Event, StartCause};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS, EventLoopWindowTargetExtMacOS};
 use tao::window::{Window, WindowBuilder};
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::RwLock;
 use tokio::time::{interval, Duration};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
@@ -64,6 +64,7 @@ fn main() -> Result<()> {
             EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| EnvFilter::new(&config.log_level)),
         )
+        .with_ansi(false)
         .with_writer(log_writer)
         .init();
 
@@ -272,22 +273,6 @@ async fn run(
         .timeout(std::time::Duration::from_secs(60))
         .build()?;
 
-    // ── Authentication ───────────────────────────────────────────────────────
-    let access_token = auth::get_access_token(&config.onedrive, &http).await?;
-
-    // Default remote root for base client
-    let default_remote_root = active_folders
-        .first()
-        .map(|f| f.remote_folder.clone())
-        .unwrap_or_else(|| "/".to_string());
-
-    // ── Cloud provider ───────────────────────────────────────────────────────
-    let provider = Arc::new(Mutex::new(OneDriveClient::new(
-        access_token,
-        default_remote_root,
-        Some(config.onedrive.clone()),
-    )));
-
     // ── File watcher ─────────────────────────────────────────────────────────
     let watch_dirs: Vec<_> = active_folders.iter().map(|f| f.local_folder.clone()).collect();
     let mut watch_rx = start_watcher(watch_dirs)?;
@@ -304,39 +289,21 @@ async fn run(
         }
     });
 
-    // ── Helper: refresh access token, update provider ─────────────────────────
-    let refresh_token = {
-        let http = http.clone();
-        let cfg = config.onedrive.clone();
-        let provider = Arc::clone(&provider);
-        move || {
-            let http = http.clone();
-            let cfg = cfg.clone();
-            let provider = Arc::clone(&provider);
-            async move {
-                match auth::get_access_token(&cfg, &http).await {
-                    Ok(token) => {
-                        provider.lock().await.set_token(token).await;
-                    }
-                    Err(e) => warn!("Token refresh failed: {}", e),
-                }
+    // A failed refresh defers this pass without stopping the scheduler.
+    let full_sync = async |reason: &str, folders: &[FolderPair], config: &Config| {
+        ui(TrayState::Syncing);
+        match reconcile_all(folders, &http, config).await {
+            Ok(s) => {
+                info!("{reason} sync done — ↑{} ↓{} ✓{} ✗{}", s.uploaded, s.downloaded, s.skipped, s.errors);
+                ui(TrayState::Idle);
+            }
+            Err(e) => {
+                warn!("{reason} sync deferred until the next sync: {e:#}");
+                ui(TrayState::Error(e.to_string()));
             }
         }
     };
-
-    // ── Initial sync ─────────────────────────────────────────────────────────
-    ui(TrayState::Syncing);
-    {
-        refresh_token().await;
-        match reconcile_all(&active_folders, &provider, &config).await {
-            Ok(s) => info!(
-                "Initial sync done — ↑{} ↓{} ✓{} ✗{}",
-                s.uploaded, s.downloaded, s.skipped, s.errors
-            ),
-            Err(e) => error!("Initial sync error: {}", e),
-        }
-    }
-    ui(TrayState::Idle);
+    full_sync("Initial", &active_folders, &config).await;
 
     // ── Main event loop ──────────────────────────────────────────────────────
     info!("CloudSync running. Watching for changes… (interval: {}s)", sync_interval_secs);
@@ -350,10 +317,16 @@ async fn run(
                         if let Some(folder) = active_folders.iter().find(|f| f.enabled && path.starts_with(&f.local_folder)) {
                             info!("FS event: {}", path.display());
                             ui(TrayState::Syncing);
-                            refresh_token().await;
-
-                            let guard = provider.lock().await;
-                            let folder_provider = guard.with_remote_root(folder.remote_folder.clone());
+                            let folder_provider = match OneDriveClient::authenticated(
+                                &http, &config.onedrive, folder.remote_folder.clone(),
+                            ).await {
+                                Ok(provider) => provider,
+                                Err(e) => {
+                                    warn!("File sync deferred until the next reconciliation: {e:#}");
+                                    ui(TrayState::Error(e.to_string()));
+                                    continue;
+                                }
+                            };
                             let db_path = StateDb::path_for_folder(&folder.local_folder);
 
                             match StateDb::open(&db_path) {
@@ -384,16 +357,7 @@ async fn run(
             // Periodic full reconcile
             Some(_) = periodic_rx.recv() => {
                 info!("Periodic sync triggered.");
-                ui(TrayState::Syncing);
-                refresh_token().await;
-                match reconcile_all(&active_folders, &provider, &config).await {
-                    Ok(s) => info!(
-                        "Periodic sync done — ↑{} ↓{} ✓{} ✗{}",
-                        s.uploaded, s.downloaded, s.skipped, s.errors
-                    ),
-                    Err(e) => error!("Periodic sync error: {}", e),
-                }
-                ui(TrayState::Idle);
+                full_sync("Periodic", &active_folders, &config).await;
             }
 
             // Config server events (from Web UI)
@@ -401,16 +365,7 @@ async fn run(
                 match server_event {
                     ConfigServerEvent::SyncNow => {
                         info!("Manual sync triggered from Web UI.");
-                        ui(TrayState::Syncing);
-                        refresh_token().await;
-                        match reconcile_all(&active_folders, &provider, &config).await {
-                            Ok(s) => info!(
-                                "Manual sync done — ↑{} ↓{} ✓{} ✗{}",
-                                s.uploaded, s.downloaded, s.skipped, s.errors
-                            ),
-                            Err(e) => error!("Manual sync error: {}", e),
-                        }
-                        ui(TrayState::Idle);
+                        full_sync("Manual", &active_folders, &config).await;
                     }
                     ConfigServerEvent::ConfigUpdated(new_cfg) => {
                         info!("Configuration updated from Web UI. Applying live changes…");
@@ -434,10 +389,7 @@ async fn run(
                         config = new_cfg;
 
                         // Trigger sync pass with new settings
-                        ui(TrayState::Syncing);
-                        refresh_token().await;
-                        let _ = reconcile_all(&active_folders, &provider, &config).await;
-                        ui(TrayState::Idle);
+                        full_sync("Configuration", &active_folders, &config).await;
                     }
                 }
             }
@@ -445,16 +397,7 @@ async fn run(
             // Manual sync triggered from tray menu
             Some(_) = sync_now_rx.recv() => {
                 info!("Manual sync triggered from tray.");
-                ui(TrayState::Syncing);
-                refresh_token().await;
-                match reconcile_all(&active_folders, &provider, &config).await {
-                    Ok(s) => info!(
-                        "Manual sync done — ↑{} ↓{} ✓{} ✗{}",
-                        s.uploaded, s.downloaded, s.skipped, s.errors
-                    ),
-                    Err(e) => error!("Manual sync error: {}", e),
-                }
-                ui(TrayState::Idle);
+                full_sync("Manual", &active_folders, &config).await;
             }
         }
     }
@@ -463,11 +406,11 @@ async fn run(
 /// Helper: Reconcile all configured active folder pairs
 async fn reconcile_all(
     folders: &[FolderPair],
-    provider: &Mutex<OneDriveClient>,
+    http: &reqwest::Client,
     config: &Config,
 ) -> Result<SyncSummary> {
     let mut total = SyncSummary::default();
-    let guard = provider.lock().await;
+    let provider = OneDriveClient::authenticated(http, &config.onedrive, "/".to_string()).await?;
 
     for folder in folders {
         if !folder.enabled {
@@ -483,7 +426,7 @@ async fn reconcile_all(
             continue;
         }
 
-        let folder_provider = guard.with_remote_root(folder.remote_folder.clone());
+        let folder_provider = provider.with_remote_root(folder.remote_folder.clone());
         let db_path = StateDb::path_for_folder(&folder.local_folder);
         let db = match StateDb::open(&db_path) {
             Ok(d) => d,

@@ -2,19 +2,20 @@
 //!
 //! Strategy (matching the recommendation from the other AI):
 //!   1. On every run, try a SILENT REFRESH from the macOS Keychain first.
-//!   2. Only open the browser if the refresh fails or no token exists.
+//!   2. Only open the browser if Microsoft requires sign-in or no token exists.
 //!   3. Save the (possibly rotated) refresh token back to Keychain every time.
 //!
 //! This means the user sees a browser login ONCE, then never again unless
 //! they revoke the app, change their password, or go 90+ days without syncing.
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use rand::RngCore;
 use reqwest::Client;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::time::Duration;
 use tracing::{info, warn};
 use url::Url;
 
@@ -47,8 +48,12 @@ fn keyring_entry() -> Result<keyring::Entry> {
         .map_err(|e| anyhow!("Keychain entry error: {}", e))
 }
 
-fn keyring_get() -> Option<String> {
-    keyring_entry().ok()?.get_password().ok()
+fn keyring_get() -> Result<Option<String>> {
+    match keyring_entry()?.get_password() {
+        Ok(token) => Ok(Some(token)),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(e) => Err(anyhow!("Could not read refresh token from Keychain: {e}")),
+    }
 }
 
 fn keyring_set(token: &str) {
@@ -73,15 +78,16 @@ fn keyring_set(token: &str) {
 ///   2. If refresh succeeds → return the access token (no browser needed).
 ///   3. If refresh fails (expired / revoked) → open browser for interactive login.
 pub async fn get_access_token(cfg: &OneDriveConfig, http: &Client) -> Result<String> {
-    if let Some(refresh_token) = keyring_get() {
+    if let Some(refresh_token) = keyring_get()? {
         info!("Found stored refresh token, attempting silent refresh…");
-        match try_refresh(cfg, http, &refresh_token).await {
-            Ok(access) => {
+        let endpoint = format!("{BASE}/token");
+        match try_refresh(cfg, http, &endpoint, &refresh_token).await? {
+            RefreshOutcome::Authenticated(access) => {
                 info!("Silent refresh succeeded — no browser login needed.");
                 return Ok(access);
             }
-            Err(e) => {
-                warn!("Silent refresh failed ({}), starting browser login…", e);
+            RefreshOutcome::SignInRequired => {
+                warn!("Microsoft requires a new sign-in, starting browser login…");
             }
         }
     } else {
@@ -104,11 +110,58 @@ pub fn logout() -> Result<()> {
 
 // ── Internal helpers ──────────────────────────────────────────────────────────
 
+enum RefreshOutcome {
+    Authenticated(String),
+    SignInRequired,
+}
+
+#[derive(Deserialize)]
+struct OAuthError {
+    error: String,
+}
+
+fn requires_sign_in(status: reqwest::StatusCode, code: &str) -> bool {
+    matches!(status, reqwest::StatusCode::BAD_REQUEST | reqwest::StatusCode::UNAUTHORIZED)
+        && matches!(code, "invalid_grant" | "interaction_required" | "login_required" | "consent_required")
+}
+
 /// Silent refresh: exchange the stored refresh token for a new access token.
 /// Handles refresh token rotation — Microsoft may issue a NEW refresh token.
-async fn try_refresh(cfg: &OneDriveConfig, http: &Client, refresh_token: &str) -> Result<String> {
-    let resp = http
-        .post(format!("{}/token", BASE))
+async fn try_refresh(
+    cfg: &OneDriveConfig,
+    http: &Client,
+    endpoint: &str,
+    refresh_token: &str,
+) -> Result<RefreshOutcome> {
+    let mut retry_delays = [1, 2].into_iter();
+    loop {
+        let error = match refresh_once(cfg, http.post(endpoint), refresh_token).await {
+            Ok(outcome) => return Ok(outcome),
+            Err(error) => error,
+        };
+
+        let retryable = error.downcast_ref::<reqwest::Error>().is_some_and(|cause| {
+            cause.is_connect() || cause.is_request() || cause.is_timeout() || cause.is_body()
+                || cause.status().is_some_and(|status| status.is_server_error())
+        });
+        if !retryable {
+            return Err(error);
+        }
+        let Some(delay) = retry_delays.next() else {
+            return Err(error);
+        };
+        warn!("OneDrive token refresh failed; retrying in {delay}s: {error:#}");
+        tokio::time::sleep(Duration::from_secs(delay)).await;
+    }
+}
+
+async fn refresh_once(
+    cfg: &OneDriveConfig,
+    request: reqwest::RequestBuilder,
+    refresh_token: &str,
+) -> Result<RefreshOutcome> {
+    let resp = request
+        .timeout(Duration::from_secs(10))
         .form(&[
             ("client_id",      cfg.client_id.as_str()),
             ("grant_type",     "refresh_token"),
@@ -116,15 +169,24 @@ async fn try_refresh(cfg: &OneDriveConfig, http: &Client, refresh_token: &str) -
             ("scope",          SCOPE),
         ])
         .send()
-        .await?;
+        .await
+        .context("Could not reach the Microsoft token endpoint; check your internet connection")?;
 
     if !resp.status().is_success() {
         let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(anyhow!("Refresh HTTP {status}: {body}"));
+        // A server-specified delay takes precedence over the short local backoff.
+        if status.is_server_error() && !resp.headers().contains_key(reqwest::header::RETRY_AFTER) {
+            resp.error_for_status_ref()?;
+        }
+        let code = resp.json::<OAuthError>().await.ok().map(|e| e.error);
+        let code = code.as_deref().unwrap_or("unknown error");
+        if requires_sign_in(status, code) {
+            return Ok(RefreshOutcome::SignInRequired);
+        }
+        return Err(anyhow!("Token refresh failed (HTTP {status}, {code})"));
     }
 
-    let token: TokenResponse = resp.json().await?;
+    let token: TokenResponse = resp.json().await.context("Could not read the Microsoft token response")?;
 
     // Refresh token ROTATION — Microsoft may hand back a new RT.
     // Always persist whatever we receive; the old one may stop working.
@@ -132,7 +194,7 @@ async fn try_refresh(cfg: &OneDriveConfig, http: &Client, refresh_token: &str) -
         keyring_set(new_rt);
     }
 
-    Ok(token.access_token)
+    Ok(RefreshOutcome::Authenticated(token.access_token))
 }
 
 /// Full interactive PKCE login flow (browser-based).
@@ -163,23 +225,20 @@ async fn interactive_login(cfg: &OneDriveConfig, http: &Client) -> Result<String
         ],
     )?;
 
-    // ── 4. Open system browser ───────────────────────────────────────────────
-    info!("Opening browser for OneDrive login…");
-    open::that(auth_url.as_str())
-        .map_err(|e| anyhow!("Failed to open browser: {}", e))?;
-
-    // ── 5. Start tiny_http server to receive the redirect ───────────────────
+    // Listen before opening the browser so a fast redirect is not lost.
     let redirect_url = Url::parse(&cfg.redirect_uri)?;
     let port = redirect_url.port().unwrap_or(8765);
 
-    info!("Waiting for Microsoft to redirect back on port {}…", port);
     let server = tiny_http::Server::http(format!("127.0.0.1:{}", port))
         .map_err(|e| anyhow!("Failed to start callback server on port {port}: {e}"))?;
 
-    // Blocking recv is fine here — we're waiting for the user to log in
-    let request = tokio::task::spawn_blocking(move || server.recv())
-        .await?
-        .map_err(|e| anyhow!("Callback receive error: {}", e))?;
+    info!("Opening browser for OneDrive login…");
+    open::that(auth_url.as_str())
+        .map_err(|e| anyhow!("Failed to open browser: {}", e))?;
+    info!("Waiting up to 5 minutes for Microsoft to redirect back on port {}…", port);
+    let request = tokio::task::spawn_blocking(move || server.recv_timeout(Duration::from_secs(300)))
+        .await??
+        .context("OneDrive sign-in timed out")?;
 
     // ── 6. Parse the callback URL ────────────────────────────────────────────
     let callback = Url::parse(&format!("http://localhost{}", request.url()))?;
@@ -246,4 +305,42 @@ async fn interactive_login(cfg: &OneDriveConfig, http: &Client) -> Result<String
 
     info!("Login successful.");
     Ok(token.access_token)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn interrupted_refresh_can_retry_without_sign_in() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/token", listener.local_addr().unwrap());
+        let worker = std::thread::spawn(move || {
+            // Drop the first connection before any HTTP response arrives.
+            drop(listener.accept().unwrap());
+            let server = tiny_http::Server::from_listener(listener, None).unwrap();
+            for (status, body) in [
+                (503, r#"{"error":"temporarily_unavailable"}"#),
+                (200, r#"{"access_token":"access"}"#),
+                (503, r#"{"error":"temporarily_unavailable"}"#),
+                (503, r#"{"error":"temporarily_unavailable"}"#),
+                (503, r#"{"error":"temporarily_unavailable"}"#),
+                (400, r#"{"error":"invalid_grant"}"#),
+            ] {
+                let request = server.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+                request.respond(tiny_http::Response::from_string(body).with_status_code(status)).unwrap();
+            }
+        });
+        let cfg = OneDriveConfig { client_id: "client".into(), redirect_uri: String::new() };
+        let http = Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap();
+        let refresh = || try_refresh(&cfg, &http, &endpoint, "stored-token");
+        assert!(matches!(refresh().await.unwrap(), RefreshOutcome::Authenticated(token) if token == "access"));
+        let error = refresh().await.err().expect("persistent outage should be returned");
+        assert_eq!(
+            error.downcast_ref::<reqwest::Error>().unwrap().status(),
+            Some(reqwest::StatusCode::SERVICE_UNAVAILABLE),
+        );
+        assert!(matches!(refresh().await.unwrap(), RefreshOutcome::SignInRequired));
+        worker.join().unwrap();
+    }
 }
